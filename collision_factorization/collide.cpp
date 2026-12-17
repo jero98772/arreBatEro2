@@ -48,6 +48,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <malloc.h>
 
 using boost::multiprecision::cpp_int;
 using boost::multiprecision::powm;
@@ -74,12 +75,22 @@ static inline void omp_set_num_threads(int) {}
 typedef cpp_int          Big;
 // Fixed-width, no allocator: stored inline, so a vector of these is one flat block with no
 // per-element heap node.  That is what makes the >126-bit widths fit in memory.
-typedef boost::multiprecision::number<
-    boost::multiprecision::cpp_int_backend<256,256,
-        boost::multiprecision::unsigned_magnitude, boost::multiprecision::unchecked, void>> U256;
-typedef boost::multiprecision::number<
-    boost::multiprecision::cpp_int_backend<576,576,
-        boost::multiprecision::unsigned_magnitude, boost::multiprecision::unchecked, void>> U576;
+//
+// Fix 7 (see the notes): this used to be one hand-written 256-bit tier (U256/U576/ModFix256).
+// UFix<BITS> is that same idea as a template, so ModFixN<BITS> below can be instantiated at
+// whatever container width a given N needs instead of only ever using 256 bits of inline
+// storage for, say, a 130-bit N -- CoeffBytes<ModFixN<BITS>> is BITS/8 bytes, exactly, with no
+// heap node and none of the per-coefficient pessimism ModBig has to assume.
+// et_off: every operation evaluates immediately to a concrete UFix<BITS> instead of a lazy
+// expression-template proxy.  The vgcd/vctz/vbitlen/modinv_plain overloads below are templated
+// on BITS and deduced from their arguments' exact type; an undeduced expression proxy would
+// silently fall through to the Big overload instead (a real conversion, not a type error) --
+// et_off is what keeps "a % N" and friends exactly UFix<BITS>, so deduction lands correctly.
+template <unsigned BITS>
+using UFix = boost::multiprecision::number<
+    boost::multiprecision::cpp_int_backend<BITS, BITS,
+        boost::multiprecision::unsigned_magnitude, boost::multiprecision::unchecked, void>,
+    boost::multiprecision::et_off>;
 typedef unsigned long long u64;
 typedef unsigned int       u32;
 typedef unsigned __int128  u128;   // the NTT layer is 64-bit: its products need 128 bits, not bignums
@@ -110,10 +121,26 @@ static inline int  vctz   (const Big &x) { return ctzbig(x); }
 static inline Big  vgcd   (const Big &a, const Big &b) { return gcd(a, b); }
 static inline Big  vtobig (const Big &x) { return x; }
 
-static inline int  vbitlen(const U256 &x) { return x.is_zero() ? 0 : (int)msb(x) + 1; }
-static inline int  vctz   (const U256 &x) { return x.is_zero() ? 0 : (int)lsb(x); }
-static inline U256 vgcd   (const U256 &a, const U256 &b) { return gcd(a, b); }
-static inline Big  vtobig (const U256 &x) { return Big(x); }
+// Templated on the backend directly, NOT on UFix<BITS>'s own BITS parameter: UFix is an alias
+// template, and deducing a function template's parameter through an alias template is not
+// something C++ supports in general (it fails silently into the next overload rather than
+// erroring where you'd notice -- see the notes on fix 7 for how this one surfaced).  Deducing
+// Backend/ET from boost's own number<Backend,ET> works directly, and covers every UFix<BITS>
+// the same way, with no per-tier overload needed.
+template <class Backend, boost::multiprecision::expression_template_option ET>
+static inline int vbitlen(const boost::multiprecision::number<Backend, ET> &x) {
+    return x.is_zero() ? 0 : (int)msb(x) + 1;
+}
+template <class Backend, boost::multiprecision::expression_template_option ET>
+static inline int vctz(const boost::multiprecision::number<Backend, ET> &x) {
+    return x.is_zero() ? 0 : (int)lsb(x);
+}
+template <class Backend, boost::multiprecision::expression_template_option ET>
+static inline boost::multiprecision::number<Backend, ET> vgcd(
+    const boost::multiprecision::number<Backend, ET> &a,
+    const boost::multiprecision::number<Backend, ET> &b) { return gcd(a, b); }
+template <class Backend, boost::multiprecision::expression_template_option ET>
+static inline Big vtobig(const boost::multiprecision::number<Backend, ET> &x) { return Big(x); }
 
 static inline int vbitlen(u128 x) {
     u64 hi = (u64)(x >> 64);
@@ -136,13 +163,14 @@ static inline u128 vgcd(u128 a, u128 b) {              // binary gcd, no divisio
     return a << sh;
 }
 static inline Big  vtobig(u128 x) { return (Big((u64)(x >> 64)) << 64) | Big((u64)x); }
-template <class V> static inline V vfrombig(const Big &x);
+// Generic default: works for Big itself (a trivial copy) and for every UFix<BITS> (via boost's
+// converting constructor from cpp_int) alike, so adding a new ModFixN<BITS> tier needs no new
+// overload here.  Only u128 -- not a boost type, no such constructor -- needs its own.
+template <class V> static inline V vfrombig(const Big &x) { return V(x); }
 static inline u128 big_to_u128(const Big &x) {
     return ((u128)(u64)Big(x >> 64) << 64) | (u64)Big(x & (Big)~0ull);
 }
-template <> inline Big  vfrombig<Big> (const Big &x) { return x; }
 template <> inline u128 vfrombig<u128>(const Big &x) { return big_to_u128(x); }
-template <> inline U256 vfrombig<U256>(const Big &x) { return U256(x); }
 
 // Extended Euclid on a plain (non-internal-form) residue.  Returns false when x is not a
 // unit mod n, which is the signal the algorithm wants: a non-unit exposes a factor.
@@ -158,10 +186,13 @@ static bool modinv_plain(const Big &x, const Big &n, Big &out) {
     out = s0 % n;
     return true;
 }
-static bool modinv_plain(const U256 &x, const U256 &n, U256 &out) {
+template <class Backend, boost::multiprecision::expression_template_option ET>
+static bool modinv_plain(const boost::multiprecision::number<Backend, ET> &x,
+                          const boost::multiprecision::number<Backend, ET> &n,
+                          boost::multiprecision::number<Backend, ET> &out) {
     Big o;
     if (!modinv_plain(Big(x), Big(n), o)) return false;
-    out = U256(o);
+    out = boost::multiprecision::number<Backend, ET>(o);
     return true;
 }
 static bool modinv_plain(u128 x, u128 n, u128 &out) {
@@ -216,32 +247,41 @@ struct ModBig {
 // deliberately pessimistic figure.  A guard that under-estimates is worse than no guard.
 template <class MOD> struct CoeffBytes;
 
-struct ModFix256 {
-    typedef U256 V;
-    U256 n, r1, mone;
-    U576 mu, n576;
+// BITS..254-bit tier generalised to any inline width: Barrett over a UFix<BITS>, same reduction
+// as ModBig (two multiplications in place of a division) but with no heap node per coefficient.
+// Used for bitlen(N) up to BITS-2 (see collide_factor): the -2 headroom is what the "while (r
+// >= n2) r -= n2" double-subtract margin and the add()/sub() carry need.  The double-width
+// accumulator is 2*BITS+64 bits -- the same 64 bits of slack over 2*BITS that the original
+// 256/576 pair used, now written once instead of copy-pasted per tier.
+template <unsigned BITS>
+struct ModFixN {
+    typedef UFix<BITS> V;
+    static const unsigned W2BITS = 2 * BITS + 64;
+    typedef UFix<W2BITS> W2;
+    V n, r1, mone;
+    W2 mu, n2;
     int k = 0;
-    void init(const U256 &N) {
+    void init(const V &N) {
         n = N; r1 = 1; mone = N - 1;
         k = (int)msb(N) + 1;
-        n576 = U576(N);
-        mu = (U576(1) << (2 * k)) / n576;           // floor(2^2k / n), once per N
+        n2 = W2(N);
+        mu = (W2(1) << (2 * k)) / n2;                // floor(2^2k / n), once per N
     }
-    inline U256 mul(const U256 &a, const U256 &b) const {
-        U576 x = U576(a) * U576(b);                 // 2k <= 508 bits, so 576 is room to spare
-        U576 q = ((x >> (k - 1)) * mu) >> (k + 1);
-        U576 r = x - q * n576;
-        while (r >= n576) r -= n576;                // at most two passes
-        return U256(r);
+    inline V mul(const V &a, const V &b) const {
+        W2 x = W2(a) * W2(b);                        // 2k <= 2*(BITS-2), well inside W2BITS
+        W2 q = ((x >> (k - 1)) * mu) >> (k + 1);
+        W2 r = x - q * n2;
+        while (r >= n2) r -= n2;                      // at most two passes
+        return V(r);
     }
-    inline U256 add(const U256 &a, const U256 &b) const { U256 t = a + b; if (t >= n) t -= n; return t; }
-    inline U256 sub(const U256 &a, const U256 &b) const { return a >= b ? U256(a - b) : U256(a + n - b); }
-    inline U256 to(const U256 &x) const { return x % n; }
-    inline U256 from(const U256 &x) const { return x; }
-    U256 pow(const U256 &a, const U256 &e) const { return powm(a, e, n); }
+    inline V add(const V &a, const V &b) const { V t = a + b; if (t >= n) t -= n; return t; }
+    inline V sub(const V &a, const V &b) const { return a >= b ? V(a - b) : V(a + n - b); }
+    inline V to(const V &x) const { return x % n; }
+    inline V from(const V &x) const { return x; }
+    V pow(const V &a, const V &e) const { return powm(a, e, n); }
 };
 
-template <> struct CoeffBytes<ModFix256> { static constexpr double value = sizeof(U256); };
+template <unsigned BITS> struct CoeffBytes<ModFixN<BITS>> { static constexpr double value = BITS / 8.0; };
 
 // ---- 128-bit Montgomery.  r1 is the internal form of 1, mone that of -1.
 struct u256 { u128 lo, hi; };
@@ -408,7 +448,10 @@ struct NttPrime {
         return (u64)(x % p);
     }
     inline u64 redbig(u128 x) const { return (u64)(x % p); }
-    inline u64 redbig(const U256 &x) const { return (u64)(U256)(x % U256(p)); }
+    template <class Backend, boost::multiprecision::expression_template_option ET>
+    inline u64 redbig(const boost::multiprecision::number<Backend, ET> &x) const {
+        return (u64)(x % boost::multiprecision::number<Backend, ET>(p));
+    }
     void setup(u64 top_root) {
         rt[NTT_MAXK]  = top_root;
         irt[NTT_MAXK] = M.pow(top_root, ((u64)1 << NTT_MAXK) - 1);
@@ -449,64 +492,129 @@ static std::vector<NttPrime> make_ntt_primes(int s) {
 }
 
 // ACL-style radix-2: forward leaves bit-reversed order, inverse consumes it.
-static void ntt_forward(const NttPrime &P, u64 *a, size_t n) {
+//
+// Fix 1 (see the notes): this no longer assumes its caller is the one source of parallelism.
+// conv() used to run the s CRT primes concurrently, one std::vector<u64> fa/fb pair per
+// thread, which is what made the scratch scale with --threads.  Now conv() runs the primes
+// one at a time and the parallelism lives here instead, inside each transform:
+//   * early stages have few blocks (nblocks = 2^len) and a lot of butterflies per block, so
+//     the inner butterfly loop is what's split across threads;
+//   * once nblocks reaches the thread count, the per-block "rot" twiddle -- which the serial
+//     version built incrementally, one block at a time -- is precomputed into a small shared
+//     table first (cheap: O(nblocks), against an O(n) stage) and the block loop itself is then
+//     split across threads, each one reading its own precomputed twiddle instead of carrying
+//     the running recurrence across a boundary no thread owns alone.
+// rotbuf is owned by the caller (PolyRing) and reused across every stage and every prime, so
+// its size never exceeds n/2 words regardless of how many primes or threads are in play.
+static void ntt_forward(const NttPrime &P, u64 *a, size_t n, std::vector<u64> &rotbuf) {
     const Mont64 &M = P.M;
     int h = __builtin_ctzll(n);
+    int T = std::max(1, omp_get_max_threads());
     for (int len = 0; len < h; len++) {
         size_t pp = (size_t)1 << (h - len - 1);
-        u64 rot = M.r1;
-        for (size_t s = 0; s < ((size_t)1 << len); s++) {
-            size_t off = s << (h - len);
-            u64 *__restrict x = a + off, *__restrict y = a + off + pp;
-            size_t i = 0;
-            for (; i + 4 <= pp; i += 4) {
-                u64 l0 = x[i],   r0 = M.mul(y[i],   rot);
-                u64 l1 = x[i+1], r1 = M.mul(y[i+1], rot);
-                u64 l2 = x[i+2], r2 = M.mul(y[i+2], rot);
-                u64 l3 = x[i+3], r3 = M.mul(y[i+3], rot);
-                x[i]   = M.add(l0, r0); y[i]   = M.sub(l0, r0);
-                x[i+1] = M.add(l1, r1); y[i+1] = M.sub(l1, r1);
-                x[i+2] = M.add(l2, r2); y[i+2] = M.sub(l2, r2);
-                x[i+3] = M.add(l3, r3); y[i+3] = M.sub(l3, r3);
+        size_t nblocks = (size_t)1 << len;
+        if (nblocks < (size_t)T) {
+            u64 rot = M.r1;
+            for (size_t s = 0; s < nblocks; s++) {
+                size_t off = s << (h - len);
+                u64 *__restrict x = a + off, *__restrict y = a + off + pp;
+                #pragma omp parallel for schedule(static)
+                for (size_t i = 0; i < pp; i++) {
+                    u64 l = x[i], r = M.mul(y[i], rot);
+                    x[i] = M.add(l, r);
+                    y[i] = M.sub(l, r);
+                }
+                if (s + 1 != nblocks) rot = M.mul(rot, P.rate2[__builtin_ctzll(~s)]);
             }
-            for (; i < pp; i++) {
-                u64 l = x[i], r = M.mul(y[i], rot);
-                x[i] = M.add(l, r);
-                y[i] = M.sub(l, r);
+        } else {
+            if (rotbuf.size() < nblocks) rotbuf.resize(nblocks);
+            {
+                u64 rot = M.r1;
+                for (size_t s = 0; s < nblocks; s++) {
+                    rotbuf[s] = rot;
+                    if (s + 1 != nblocks) rot = M.mul(rot, P.rate2[__builtin_ctzll(~s)]);
+                }
             }
-            if (s + 1 != ((size_t)1 << len)) rot = M.mul(rot, P.rate2[__builtin_ctzll(~s)]);
+            #pragma omp parallel for schedule(static)
+            for (size_t s = 0; s < nblocks; s++) {
+                size_t off = s << (h - len);
+                u64 *__restrict x = a + off, *__restrict y = a + off + pp;
+                u64 rot = rotbuf[s];
+                size_t i = 0;
+                for (; i + 4 <= pp; i += 4) {
+                    u64 l0 = x[i],   r0 = M.mul(y[i],   rot);
+                    u64 l1 = x[i+1], r1 = M.mul(y[i+1], rot);
+                    u64 l2 = x[i+2], r2 = M.mul(y[i+2], rot);
+                    u64 l3 = x[i+3], r3 = M.mul(y[i+3], rot);
+                    x[i]   = M.add(l0, r0); y[i]   = M.sub(l0, r0);
+                    x[i+1] = M.add(l1, r1); y[i+1] = M.sub(l1, r1);
+                    x[i+2] = M.add(l2, r2); y[i+2] = M.sub(l2, r2);
+                    x[i+3] = M.add(l3, r3); y[i+3] = M.sub(l3, r3);
+                }
+                for (; i < pp; i++) {
+                    u64 l = x[i], r = M.mul(y[i], rot);
+                    x[i] = M.add(l, r);
+                    y[i] = M.sub(l, r);
+                }
+            }
         }
     }
 }
-static void ntt_inverse(const NttPrime &P, u64 *a, size_t n) {
+static void ntt_inverse(const NttPrime &P, u64 *a, size_t n, std::vector<u64> &rotbuf) {
     const Mont64 &M = P.M;
     int h = __builtin_ctzll(n);
+    int T = std::max(1, omp_get_max_threads());
     for (int len = h; len >= 1; len--) {
         size_t pp = (size_t)1 << (h - len);
-        u64 irot = M.r1;
-        for (size_t s = 0; s < ((size_t)1 << (len - 1)); s++) {
-            size_t off = s << (h - len + 1);
-            u64 *__restrict x = a + off, *__restrict y = a + off + pp;
-            size_t i = 0;
-            for (; i + 4 <= pp; i += 4) {
-                u64 l0 = x[i],   r0 = y[i];
-                u64 l1 = x[i+1], r1 = y[i+1];
-                u64 l2 = x[i+2], r2 = y[i+2];
-                u64 l3 = x[i+3], r3 = y[i+3];
-                x[i]   = M.add(l0, r0); y[i]   = M.mul(M.sub(l0, r0), irot);
-                x[i+1] = M.add(l1, r1); y[i+1] = M.mul(M.sub(l1, r1), irot);
-                x[i+2] = M.add(l2, r2); y[i+2] = M.mul(M.sub(l2, r2), irot);
-                x[i+3] = M.add(l3, r3); y[i+3] = M.mul(M.sub(l3, r3), irot);
+        size_t nblocks = (size_t)1 << (len - 1);
+        if (nblocks < (size_t)T) {
+            u64 irot = M.r1;
+            for (size_t s = 0; s < nblocks; s++) {
+                size_t off = s << (h - len + 1);
+                u64 *__restrict x = a + off, *__restrict y = a + off + pp;
+                #pragma omp parallel for schedule(static)
+                for (size_t i = 0; i < pp; i++) {
+                    u64 l = x[i], r = y[i];
+                    x[i] = M.add(l, r);
+                    y[i] = M.mul(M.sub(l, r), irot);
+                }
+                if (s + 1 != nblocks) irot = M.mul(irot, P.irate2[__builtin_ctzll(~s)]);
             }
-            for (; i < pp; i++) {
-                u64 l = x[i], r = y[i];
-                x[i] = M.add(l, r);
-                y[i] = M.mul(M.sub(l, r), irot);
+        } else {
+            if (rotbuf.size() < nblocks) rotbuf.resize(nblocks);
+            {
+                u64 irot = M.r1;
+                for (size_t s = 0; s < nblocks; s++) {
+                    rotbuf[s] = irot;
+                    if (s + 1 != nblocks) irot = M.mul(irot, P.irate2[__builtin_ctzll(~s)]);
+                }
             }
-            if (s + 1 != ((size_t)1 << (len - 1))) irot = M.mul(irot, P.irate2[__builtin_ctzll(~s)]);
+            #pragma omp parallel for schedule(static)
+            for (size_t s = 0; s < nblocks; s++) {
+                size_t off = s << (h - len + 1);
+                u64 *__restrict x = a + off, *__restrict y = a + off + pp;
+                u64 irot = rotbuf[s];
+                size_t i = 0;
+                for (; i + 4 <= pp; i += 4) {
+                    u64 l0 = x[i],   r0 = y[i];
+                    u64 l1 = x[i+1], r1 = y[i+1];
+                    u64 l2 = x[i+2], r2 = y[i+2];
+                    u64 l3 = x[i+3], r3 = y[i+3];
+                    x[i]   = M.add(l0, r0); y[i]   = M.mul(M.sub(l0, r0), irot);
+                    x[i+1] = M.add(l1, r1); y[i+1] = M.mul(M.sub(l1, r1), irot);
+                    x[i+2] = M.add(l2, r2); y[i+2] = M.mul(M.sub(l2, r2), irot);
+                    x[i+3] = M.add(l3, r3); y[i+3] = M.mul(M.sub(l3, r3), irot);
+                }
+                for (; i < pp; i++) {
+                    u64 l = x[i], r = y[i];
+                    x[i] = M.add(l, r);
+                    y[i] = M.mul(M.sub(l, r), irot);
+                }
+            }
         }
     }
     u64 ninv = M.pow(M.to(P.red64(n)), P.p - 2);
+    #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; i++) a[i] = M.mul(a[i], ninv);
 }
 
@@ -533,13 +641,25 @@ static const u64 *garner_inv() {
     return tbl.data();
 }
 
-// What one ladder step at width W really costs, in bytes.  Previously this lived inline in the
-// width guard and undercounted by 1.7x single-threaded and 2.5x at --threads 16, which made the
-// guard useless for its one job.  Three corrections:
-//   * the transform scratch is 2 buffers of n = 2W per CRT prime, not 2 buffers of W;
-//   * stage2_blocks holds seven array-widths at once (F + Lp + Pp + cv + Wj = W+W+2W+2W+W),
-//     not five;
-//   * a coefficient costs what its modulus type costs, not bitlen(N)/8 + 24.
+// What one ladder step at width W really costs, in bytes.
+//
+// This has been rewritten once already (see the comment this replaces, in the version before
+// fixes 1-6): that version undercounted by 1.7x single-threaded and 2.5x at --threads 16.
+// Fixes 1-6 change the shape of the cost enough that the model needs rewriting again, which is
+// the point of point 10 in the notes ("update the model in the same commit or the guard goes
+// back to being decorative"):
+//   * fix 1 means the transform scratch no longer scales with --threads at all: the CRT primes
+//     run one at a time, so there is exactly one b-side buffer (fb) regardless of thread count,
+//     plus a twiddle table (rotbuf) bounded by n/2;
+//   * fix 2 means the a-side transform runs directly in its slot of res, so there is no
+//     separate fa buffer to count;
+//   * fixes 3+4 mean Lp and Pp are never materialised and cv is W words, not 2W -- what is live
+//     at once is build_F's cp+F (2W) and, during conv, F+cv (2W again, since F now has to
+//     survive through conv instead of being freed before it) -- so the coefficient-side peak is
+//     2W, not 5W, not quite the 1W a first look at fixes 3+4 in isolation suggests (that 1W
+//     undercounts the transient overlap between F and cv right at the end of conv);
+//   * fix 5 doesn't change the peak by itself (cp+F was already the 2W counted above) but is
+//     what makes that 2W correct instead of 4W.
 static inline int bitlen_u64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
 
 // How many CRT primes a convolution of `terms` terms over a modulus of `nbits` bits needs.
@@ -552,38 +672,92 @@ static int need_primes_for(int nbits, size_t terms) {
 }
 
 static double width_bytes(int nbits, u64 W, int sprimes, int threads, double coeff_bytes) {
+    (void)nbits; (void)threads;        // threads no longer changes this at all -- see above
     const double n = 2.0 * (double)W;                       // cyclic transform length
-    const double pairs = (double)std::min(threads, sprimes);// only the threads that run grow one
-    (void)nbits;
-    return (double)sprimes * n * 8.0                        // CRT residue planes (res)
-         + pairs * 2.0 * n * 8.0                            // tfa/tfb scratch
-         + 5.0 * (double)W * coeff_bytes                    // Lp + Pp + cv live across conv
-         + 0.15 * 5.0 * (double)W * coeff_bytes;            // allocator slack, measured
+    double transform = (double)sprimes * n * 8.0            // CRT residue planes (res; doubles
+                                                              // as the a-side transform buffer)
+                      + n * 8.0                              // the lone b-side buffer (fb)
+                      + (double)W * 8.0;                      // twiddle table (rotbuf), worst case
+    double coeff = 2.0 * (double)W * coeff_bytes;            // build_F's cp+F; conv's F+cv
+    return transform + coeff + 0.15 * coeff;                 // + measured allocator slack
 }
 
 // C(a) = a(a-1)/2, the chirp exponent.  Spelled out so a = 0 does not lean on 0 * (0 - 1)
 // wrapping in unsigned arithmetic.  a <= 2^24 + 1 here, so the result fits a u64.
 static inline u64 tri(u64 a) { return a ? a * (a - 1) / 2 : 0; }
 
+// Fix 3 (see the notes): stage2_blocks used to fill Lp[0..W] and Pp[0..2W) once, as plain
+// std::vector<V> arrays, and conv() reduced each element mod every CRT prime by reading that
+// array s times.  Both Lp[k] = F[k']*tinv^{C(k')} and Pp[k] = t^{C(k)} are closed-form
+// recurrences in k, so instead of ever materialising them, a ChirpGen computes one element at
+// a time and writes its reduction mod a given CRT prime straight into the transform buffer --
+// conv() calls fill() once per prime, so the recurrence itself is walked once per prime (s
+// times total, s <= MAXCRT = 6) rather than the backing array ever existing.  That is strictly
+// more arithmetic than before (closed-form pow()s instead of one array read), but every pow()
+// here is O(1) worth of amortised work against an O(len) transform, so it is noise next to the
+// memory it removes.
+//   reversed = false : element k (0 <= k < len) is base^C(k), written to buf[k]            (Pp)
+//   reversed = true  : element k is F[k] * base^C(k), written to buf[len - 1 - k]          (Lp)
+//     (buf[len .. n) is left as conv() already zeroed it; Lp has only W+1 < n = 2W entries)
+template <class MOD>
+struct ChirpGen {
+    typedef typename MOD::V V;
+    const MOD *M;
+    V base;
+    size_t len;
+    bool reversed;
+    const std::vector<V> *F;     // only read when reversed
+
+    void fill(const NttPrime &P, u64 *buf, size_t /*n*/, int threads) const {
+        size_t L = len;
+        if (!L) return;
+        int T = std::max(1, threads);
+        u64 span = ((u64)L + (u64)T - 1) / (u64)T;
+        #pragma omp parallel for schedule(static)
+        for (int th = 0; th < T; th++) {
+            u64 a = (u64)th * span, b = std::min<u64>(L, a + span);
+            if (a >= b) continue;
+            V acc = M->pow(base, (V)tri(a)), tk = M->pow(base, (V)a);
+            for (u64 k = a; k < b; k++) {
+                V plain = reversed ? M->from(M->mul(M->to((*F)[k]), acc)) : M->from(acc);
+                u64 dstidx = reversed ? (u64)(L - 1 - k) : k;
+                buf[dstidx] = P.M.mul(P.redbig(plain), P.M.r2);
+                acc = M->mul(acc, tk); tk = M->mul(tk, base);
+            }
+        }
+    }
+};
+
 // Polynomial arithmetic over Z/NZ.  Coefficients are plain residues in [0,N).
+//
+// Fixes 1, 2, 4 (see the notes), applied together in conv():
+//   * the CRT primes are processed one at a time instead of concurrently (fix 1), so the
+//     transform scratch is one pair of buffers, period -- parallelism now lives inside
+//     ntt_forward/ntt_inverse, which scale with the machine instead of with s;
+//   * every call is cyclic (the linear-convolution path had no caller: it was PolyRing::mul,
+//     which nothing in this file calls any more -- deleted, and conv() asserts cyc != 0), and
+//     a cyclic convolution's plane width equals the transform length, so the a-side transform
+//     is done directly in its slot of res instead of a separate fa buffer that gets copied in
+//     afterward (fix 2);
+//   * the Garner reconstruction only ever needs to look at the W rows that stage2_blocks reads,
+//     so conv() takes [out_lo, out_hi) and only reconstructs that range (fix 4).
 template <class MOD> struct PolyRing {
     typedef typename MOD::V V;
     MOD M;
     std::vector<NttPrime> &pr = ntt_primes();
     long long butterflies = 0;
     std::vector<V> pmod;                               // p_i mod N, internal form; depends only on N
-    std::vector<u64> res;
-    std::vector<std::vector<u64>> tfa, tfb;        // [thread][n], so the primes run concurrently
+    std::vector<u64> res;                              // s planes of rl words: plane t IS prime t's
+                                                        // a-side transform buffer (fix 2)
+    std::vector<u64> fb;                               // the lone b-side scratch buffer, reused
+                                                        // across every prime in turn (fix 1)
+    std::vector<u64> rotbuf;                           // shared twiddle scratch (see ntt_forward)
+    int threads = 1;
 
     void init(const V &N, int maxprimes = MAXCRT) {
         M.init(N);
         pmod.resize(pr.size());
         for (size_t i = 0; i < pr.size(); i++) pmod[i] = M.to((V)pr[i].p % M.n);
-        // The pool is indexed by thread id so it must be T long, but the entries grow to n
-        // lazily -- conv has only s iterations, so at most min(T, s) pairs are ever allocated.
-        // That is already minimal; the bug was in the estimate, which ignored the count entirely.
-        int T = omp_get_max_threads();
-        if ((int)tfa.size() < T) { tfa.resize(T); tfb.resize(T); }
     }
 
     int need_primes(size_t terms) const {
@@ -592,42 +766,34 @@ template <class MOD> struct PolyRing {
         return k > 0 ? k : 1;
     }
 
-    void mul(const std::vector<V> &a, const std::vector<V> &b, std::vector<V> &c) {
-        conv(a, b, 0, c);
-    }
-    // cyc = 0 : linear convolution.  cyc = L : cyclic convolution of length L (a power of two).
-    void conv(const std::vector<V> &a, const std::vector<V> &b, size_t cyc, std::vector<V> &c) {
-        size_t rl, n;
-        if (cyc) { n = cyc; rl = cyc; }
-        else { rl = a.size() + b.size() - 1; n = 1; while (n < rl) n <<= 1; }
-        int s = need_primes(std::min(n, std::min(a.size(), b.size())));
+    // Cyclic convolution of length cyc.  ga/gb generate the two operands (see ChirpGen); only
+    // rows [out_lo, out_hi) of the result are reconstructed, into c[0 .. out_hi-out_lo).
+    void conv(const ChirpGen<MOD> &ga, const ChirpGen<MOD> &gb, size_t cyc,
+              size_t out_lo, size_t out_hi, std::vector<V> &c) {
+        assert(cyc != 0);
+        size_t n = cyc, rl = cyc;
+        int s = need_primes(std::min(n, std::min(ga.len, gb.len)));
         assert(s <= MAXCRT);                            // t[MAXCRT] in the Garner loop below
-        if (res.size() < (size_t)s * rl) res.resize((size_t)s * rl);   // no zero-fill: every
-                                                                       // element is written below
+        // Fix 6: swap-with-empty before growing, so the old (garbage) contents are freed before
+        // the new, larger block is requested instead of both being live at once -- the ladder
+        // doubles W every step, so without this the peak transiently includes the previous,
+        // half-sized allocation too, right at the moment memory is tightest.
+        size_t want = (size_t)s * rl;
+        if (res.size() < want) { std::vector<u64>().swap(res); res.resize(want); }
+        if (fb.size() < n) { std::vector<u64>().swap(fb); fb.resize(n); }
         long long bf = 0;
-        // The s transforms are completely independent: one per CRT prime, no shared state.
-        #pragma omp parallel for schedule(dynamic, 1) reduction(+:bf)
         for (int t = 0; t < s; t++) {
             NttPrime &P = pr[t];
-            std::vector<u64> &fa = tfa[omp_get_thread_num()];
-            std::vector<u64> &fb = tfb[omp_get_thread_num()];
-            if (fa.size() < n) { fa.resize(n); fb.resize(n); }
-            std::fill(fa.begin(), fa.begin() + n, 0);
+            u64 *dst = res.data() + (size_t)t * rl;     // this prime's a-side transform buffer
+            std::fill(dst, dst + n, 0);
+            ga.fill(P, dst, n, threads);
             std::fill(fb.begin(), fb.begin() + n, 0);
-            for (size_t i = 0; i < a.size(); i++) {
-                u64 v = P.M.mul(P.redbig(a[i]), P.M.r2);
-                if (i < n) fa[i] = v; else fa[i % n] = P.M.add(fa[i % n], v);
-            }
-            for (size_t i = 0; i < b.size(); i++) {
-                u64 v = P.M.mul(P.redbig(b[i]), P.M.r2);
-                if (i < n) fb[i] = v; else fb[i % n] = P.M.add(fb[i % n], v);
-            }
-            ntt_forward(P, fa.data(), n);
-            ntt_forward(P, fb.data(), n);
-            for (size_t i = 0; i < n; i++) fa[i] = P.M.mul(fa[i], fb[i]);
-            ntt_inverse(P, fa.data(), n);
-            u64 *dst = res.data() + (size_t)t * rl;
-            for (size_t i = 0; i < rl; i++) dst[i] = P.M.from(fa[i]);
+            gb.fill(P, fb.data(), n, threads);
+            ntt_forward(P, dst, n, rotbuf);
+            ntt_forward(P, fb.data(), n, rotbuf);
+            for (size_t i = 0; i < n; i++) dst[i] = P.M.mul(dst[i], fb[i]);
+            ntt_inverse(P, dst, n, rotbuf);
+            for (size_t i = 0; i < n; i++) dst[i] = P.M.from(dst[i]);
             bf += 3LL * (long long)n * __builtin_ctzll(n) / 2;
         }
         butterflies += bf;
@@ -635,9 +801,10 @@ template <class MOD> struct PolyRing {
         // it is a table lookup rather than s(s-1)/2 modular exponentiations per convolution.
         const u64 *invm = garner_inv();
         const std::vector<V> &pm = pmod;                // depends only on N: built in init()
-        c.assign(rl, 0);
+        size_t outlen = out_hi - out_lo;
+        c.assign(outlen, 0);
         #pragma omp parallel for schedule(static)
-        for (size_t idx = 0; idx < rl; idx++) {
+        for (size_t idx = out_lo; idx < out_hi; idx++) {
             u64 t[MAXCRT];
             for (int i = 0; i < s; i++) {
                 const Mont64 &Mi = pr[i].M;
@@ -654,7 +821,7 @@ template <class MOD> struct PolyRing {
                 V ti = t[i]; if (ti >= M.n) ti %= M.n;
                 acc = M.add(acc, ti);
             }
-            c[idx] = acc;
+            c[idx - out_lo] = acc;
         }
     }
 };
@@ -682,30 +849,76 @@ struct CollideStats {
 struct PrimeTable {
     std::vector<u32> primes;
     u64 cap = 1;                        // every prime <= cap is in `primes`
+    // Fix 8 (see the notes): build() used to sieve the whole (cap, limit] range as one byte
+    // array -- at limit = 2^28 that is a 134 MB transient on top of the table it keeps, and it
+    // re-trial-divided every odd candidate up to sqrt(hi) from scratch on every call just to
+    // find its own base primes.  Sieving fixed 32 KB blocks against the base primes up to
+    // sqrt(limit) instead bounds the transient at 32 KB regardless of limit, and gets its base
+    // primes from this same table (built up to sqrt(limit) first, recursively -- the recursion
+    // bottoms out in O(log log limit) steps since each level's bound is a square root of the
+    // last).  stage2_primes still needs random access into the kept `primes` vector (it binary-
+    // searches ranges), so the table itself still has to be retained; only the transient sieve
+    // buffer shrinks.
+    static const u64 BLOCK = 1 << 15;             // 32 Ki odd-indexed slots per segment
+    // Below this, sieving (cap, limit] as one plain segment is already cheap and simple, and
+    // it sidesteps bootstrapping base primes from a table that may not reach sqrt(limit) yet.
+    static const u64 SMALL = 1 << 16;
     void build(u64 limit) {
         if (limit <= cap) return;
         if (primes.empty()) primes.push_back(2);
-        // Sieve the odd numbers of (cap, limit] in one segment.
-        u64 lo = cap + 1, hi = limit;
-        if (!(lo & 1)) lo++;                                   // first odd > cap
-        if (hi >= lo) {
-            size_t cnt = (size_t)((hi - lo) / 2) + 1;          // lo, lo+2, ... <= hi
-            std::vector<unsigned char> comp(cnt, 0);
-            for (u64 q = 3; q * q <= hi; q += 2) {
-                if (q > 3) {                                   // q must itself be prime
+        u64 hi = limit;
+        if (hi < SMALL) {                                      // small range: one plain segment
+            u64 lo = cap + 1;
+            if (!(lo & 1)) lo++;
+            if (hi >= lo) {
+                size_t cnt = (size_t)((hi - lo) / 2) + 1;
+                std::vector<unsigned char> comp(cnt, 0);
+                for (u64 q = 3; q * q <= hi; q += 2) {
                     bool pr = true;
                     for (u64 d = 3; d * d <= q; d += 2) if (q % d == 0) { pr = false; break; }
                     if (!pr) continue;
+                    u64 start = q * q;
+                    if (start < lo) {
+                        start = ((lo + q - 1) / q) * q;
+                        if (!(start & 1)) start += q;
+                    }
+                    for (u64 j = start; j <= hi; j += 2 * q) comp[(size_t)((j - lo) / 2)] = 1;
                 }
+                for (size_t i = 0; i < cnt; i++)
+                    if (!comp[i]) primes.push_back((u32)(lo + 2 * (u64)i));
+            }
+            cap = limit;
+            return;
+        }
+        // Large range: sieve fixed 32 KB blocks against base primes up to sqrt(hi), pulled from
+        // this same table (built up to sqrt(hi) first if it isn't already there).  sqrt(hi) < hi
+        // whenever hi >= SMALL, and the recursive call's own hi is that sqrt -- strictly
+        // decreasing, and it lands below SMALL in one step for every hi this program ever
+        // reaches, so the recursion is bounded regardless.
+        u64 rt = (u64)std::sqrt((double)hi) + 2;
+        while (rt > 2 && rt * rt > hi) rt--;
+        if (rt > cap) build(rt);
+        u64 lo = cap + 1;                                      // recomputed AFTER the recursive
+        if (!(lo & 1)) lo++;                                   // build(), whose own cap update
+        if (hi < lo) { cap = limit; return; }                  // this must see
+        size_t nbase = (size_t)(std::upper_bound(primes.begin(), primes.end(),
+                                 (u32)std::min<u64>(rt, 0xFFFFFFFFull)) - primes.begin());
+        for (u64 blo = lo; blo <= hi; blo += 2 * BLOCK) {
+            u64 bhi = std::min(hi, blo + 2 * BLOCK - 2);
+            size_t cnt = (size_t)((bhi - blo) / 2) + 1;        // blo, blo+2, ... <= bhi
+            std::vector<unsigned char> comp(cnt, 0);
+            for (size_t pi = 1; pi < nbase; pi++) {            // primes[0] = 2 needs no marking
+                u64 q = primes[pi];
+                if (q * q > bhi) break;
                 u64 start = q * q;
-                if (start < lo) {
-                    start = ((lo + q - 1) / q) * q;
+                if (start < blo) {
+                    start = ((blo + q - 1) / q) * q;
                     if (!(start & 1)) start += q;              // keep it odd
                 }
-                for (u64 j = start; j <= hi; j += 2 * q) comp[(size_t)((j - lo) / 2)] = 1;
+                for (u64 j = start; j <= bhi; j += 2 * q) comp[(size_t)((j - blo) / 2)] = 1;
             }
             for (size_t i = 0; i < cnt; i++)
-                if (!comp[i]) primes.push_back((u32)(lo + 2 * (u64)i));
+                if (!comp[i]) primes.push_back((u32)(blo + 2 * (u64)i));
         }
         cap = limit;
     }
@@ -831,9 +1044,23 @@ template <class MOD> struct Collider {
     }
 
     // ------------------------------------- stage 2b: F_W by q-binomials, parallel blocked scan
+    //
+    // Fix 5 (see the notes): cp, iv, q and F used to be four separate W+1-long arrays live at
+    // once.  q[k] is only ever read back at index k (by the final loop below), and iv[k]
+    // likewise, so both now share F's buffer instead of having one of their own: F first holds
+    // each tile's running numerator product, then (c^k-1)^{-1}, then finally q[k] itself -- the
+    // same slot, three things in turn, read-then-overwritten each time so nothing is lost.  The
+    // batched inversion (one minv() amortised over many multiplications, instead of one minv()
+    // per element) now runs 4096 elements at a time rather than over a whole thread's chunk,
+    // which keeps the live working set per thread small and cache-resident ("TILE" below) while
+    // still amortising minv() just as well.  cp has to stay a real array: the q loop reads
+    // cp[W-k+1] against cp[k], a mirrored access that cp's own sequential fill doesn't support
+    // recomputing on the fly.
+    static const u64 BF_TILE = 4096;
     V build_F(V c, u64 W, std::vector<V> &F) {
         const u64 n1 = W + 1;
-        std::vector<V> cp(n1), iv(n1), q(n1);
+        std::vector<V> cp(n1);
+        F.assign(n1, 0);                                    // F doubles as iv, then as q
         int T = threads;
         u64 span = (n1 + T - 1) / T;
 
@@ -845,51 +1072,59 @@ template <class MOD> struct Collider {
             for (u64 k = a; k < b; k++) { cp[k] = z; z = M.mul(z, c); }
         }
 
-        // iv[k] = (c^k - 1)^{-1}, by one batched inversion per chunk (T inversions, not one)
-        std::vector<V> tot(T, 0);
-        std::vector<char> bad(T, 0);
-        #pragma omp parallel for schedule(static)
-        for (int t = 0; t < T; t++) {
-            u64 a = std::max<u64>(1, (u64)t * span), b = std::min(n1, (u64)(t + 1) * span);
-            if (a >= b) { tot[t] = M.r1; continue; }
-            V run = M.r1;
-            for (u64 k = a; k < b; k++) { iv[k] = run; run = M.mul(run, M.sub(cp[k], M.r1)); }
-            tot[t] = run;                                   // product of the chunk
-            V inv;
-            if (!minv(run, inv)) { bad[t] = 1; continue; }
-            for (u64 k = b; k-- > a; ) {
-                V den = M.sub(cp[k], M.r1);
-                V tmp = M.mul(iv[k], inv);               // iv[k] held prefix(<k); now it is den^{-1}
-                iv[k] = tmp;
-                inv = M.mul(inv, den);
-            }
-        }
-        for (int t = 0; t < T; t++) if (bad[t]) {           // some c^k - 1 is not invertible
-            u64 a = std::max<u64>(1, (u64)t * span), b = std::min(n1, (u64)(t + 1) * span);
-            for (u64 k = a; k < b; k++) {
-                V g = vgcd(M.sub(cp[k], M.r1), N);
-                if (g > 1 && g < N) { S.e = k; S.how = "sieve: c^k - 1 shares a factor"; F.clear(); return g; }
-            }
-            F.clear(); return 0;
-        }
-
-        // q[k] = [W,k]_c = prod_{i<=k} (c^{W-i+1} - 1) * iv[i], a prefix product -> blocked scan
+        // q[k] = [W,k]_c = prod_{i<=k} (c^{W-i+1} - 1) * (c^i-1)^{-1}, a prefix product, with
+        // the batched inversion of (c^i-1) folded straight into the same pass, one small tile
+        // at a time.
+        std::vector<V> badfac(T, 0);
+        std::vector<u64> badk(T, 0);
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < T; t++) {
             u64 a = (u64)t * span, b = std::min(n1, a + span);
             if (a >= b) continue;
-            V run = M.r1;
-            for (u64 k = a; k < b; k++) {
-                if (k) run = M.mul(run, M.mul(M.sub(cp[W - k + 1], M.r1), iv[k]));
-                q[k] = run;
+            V run_q = M.r1;
+            for (u64 ts = a; ts < b; ts += BF_TILE) {
+                u64 te = std::min(b, ts + BF_TILE);
+                // c^0 - 1 = 0 is never invertible and was never meant to be inverted: q[0] = 1
+                // by definition (the fold pass below sets F[0] directly, guarded by "if (k)",
+                // exactly as the original iv/q passes did with std::max<u64>(1, ...)).  Only
+                // the very first tile of the very first chunk ever contains k = 0, so excluding
+                // it here is the one-line fix that keeps that degenerate term out of the batch.
+                u64 is = std::max<u64>(ts, 1);
+                if (is < te) {
+                    V run = M.r1;
+                    for (u64 k = is; k < te; k++) { F[k] = run; run = M.mul(run, M.sub(cp[k], M.r1)); }
+                    V inv;
+                    if (!minv(run, inv)) {
+                        V found = 0; u64 foundk = 0;
+                        for (u64 k = is; k < te; k++) {
+                            V gg = vgcd(M.sub(cp[k], M.r1), N);
+                            if (gg > 1 && gg < N) { found = gg; foundk = k; break; }
+                        }
+                        badfac[t] = found; badk[t] = foundk;
+                        break;
+                    }
+                    for (u64 k = te; k-- > is; ) {           // recover (c^k-1)^{-1} from the prefix
+                        V den = M.sub(cp[k], M.r1);
+                        V tmp = M.mul(F[k], inv);
+                        F[k] = tmp;
+                        inv = M.mul(inv, den);
+                    }
+                }
+                for (u64 k = ts; k < te; k++) {              // fold straight into the q scan
+                    if (k) run_q = M.mul(run_q, M.mul(M.sub(cp[W - k + 1], M.r1), F[k]));
+                    F[k] = run_q;
+                }
             }
         }
+        for (int t = 0; t < T; t++) if (badfac[t]) {
+            S.e = badk[t]; S.how = "sieve: c^k - 1 shares a factor"; F.clear(); return badfac[t];
+        }
+
         std::vector<V> off(T + 1, M.r1);                 // serial pass over T chunk totals
         for (int t = 0; t < T; t++) {
             u64 a = (u64)t * span, b = std::min(n1, a + span);
-            off[t + 1] = (a < b) ? M.mul(off[t], q[b - 1]) : off[t];
+            off[t + 1] = (a < b) ? M.mul(off[t], F[b - 1]) : off[t];
         }
-        F.assign(n1, 0);
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < T; t++) {
             u64 a = (u64)t * span, b = std::min(n1, a + span);
@@ -897,7 +1132,7 @@ template <class MOD> struct Collider {
             V chi = mpow(c, (V)tri(a));                   // c^{C(k)}, one powmod per chunk
             for (u64 k = a; k < b; k++) {
                 if (k > a) chi = M.mul(chi, cp[k - 1]);
-                V v = M.mul(chi, M.mul(off[t], q[k]));
+                V v = M.mul(chi, M.mul(off[t], F[k]));
                 F[k] = M.from(((W - k) & 1) ? M.sub(0, v) : v);
             }
         }
@@ -937,41 +1172,22 @@ template <class MOD> struct Collider {
         if (!minv(t, tinv)) return 0;
 
         size_t n1 = W + 1, n2 = 2 * W;
-        std::vector<V> Lp(n1), Pp(n2);
-        int T = threads;
-        // Every chirp entry is x^{C(k)} with C(k) = k(k-1)/2, so a chunk starting at index a can
-        // enter with a single exponentiation x^{C(a)} and then step: the prefix chain breaks.
-        {
-            u64 span = (n1 + T - 1) / T;
-            #pragma omp parallel for schedule(static)
-            for (int th = 0; th < T; th++) {
-                u64 a = (u64)th * span, b = std::min<u64>(n1, a + span);
-                if (a >= b) continue;
-                V acc = mpow(tinv, (V)tri(a)), tk = mpow(tinv, (V)a);
-                for (u64 i = a; i < b; i++) {
-                    Lp[n1 - 1 - i] = M.from(M.mul(M.to(F[i]), acc));
-                    acc = M.mul(acc, tk); tk = M.mul(tk, tinv);
-                }
-            }
-        }
-        {
-            u64 span = (n2 + T - 1) / T;
-            #pragma omp parallel for schedule(static)
-            for (int th = 0; th < T; th++) {
-                u64 a = (u64)th * span, b = std::min<u64>(n2, a + span);
-                if (a >= b) continue;
-                V acc = mpow(t, (V)tri(a)), tk = mpow(t, (V)a);
-                for (u64 k = a; k < b; k++) { Pp[k] = M.from(acc); acc = M.mul(acc, tk); tk = M.mul(tk, t); }
-            }
-        }
-        std::vector<V>().swap(F);                  // F only fed Lp; release it before conv
-        std::vector<V> cv;
-        R.conv(Lp, Pp, 2 * W, cv);                 // cyclic length 2W: rows W..2W-1 are exact
-        S.butterflies = R.butterflies;
-        std::vector<V>().swap(Lp);                 // consumed by conv
-        std::vector<V>().swap(Pp);
+        // Fix 3: Lp and Pp are generated on the fly inside conv() (once per CRT prime) rather
+        // than materialised here.  gLp reads F throughout the call -- F is released right after
+        // conv() returns instead of before, since conv() is now its only remaining reader.
+        ChirpGen<MOD> gLp{&M, tinv, n1, true,  &F};
+        ChirpGen<MOD> gPp{&M, t,    n2, false, nullptr};
 
-        std::vector<V> Wj(W);
+        std::vector<V> cv;
+        // Fix 4: cyclic length 2W, but only rows W..2W-1 are ever read -- conv() reconstructs
+        // just that range, directly into cv[0..W) (cv[j] is the old code's cv[W + j]).
+        R.conv(gLp, gPp, 2 * W, W, 2 * W, cv);
+        S.butterflies = R.butterflies;
+        std::vector<V>().swap(F);                  // conv() has now read every element it needs
+
+        int T = threads;
+        // Fix 4 (second half): cv is already exactly the old "cv[W+j]" row; fold the Wj chirp
+        // into it in place instead of allocating a second W-sized array.
         {
             u64 span = (W + T - 1) / T;
             #pragma omp parallel for schedule(static)
@@ -979,12 +1195,13 @@ template <class MOD> struct Collider {
                 u64 a = (u64)th * span, b = std::min<u64>(W, a + span);
                 if (a >= b) continue;
                 V acc = mpow(tinv, (V)tri(a)), tk = mpow(tinv, (V)a);
-                for (u64 j = a; j < b; j++) { Wj[j] = M.mul(M.to(cv[W + j]), acc);
-                                              acc = M.mul(acc, tk); tk = M.mul(tk, tinv); }
+                for (u64 j = a; j < b; j++) {
+                    cv[j] = M.mul(M.to(cv[j]), acc);
+                    acc = M.mul(acc, tk); tk = M.mul(tk, tinv);
+                }
             }
         }
-        std::vector<V>().swap(cv);                 // only rows W..2W-1 mattered, now in Wj
-        Wj[0] = M.r1;                              // F_W(1) = 0; e = 1..W already tested in build_F
+        cv[0] = M.r1;                              // F_W(1) = 0; e = 1..W already tested in build_F
 
         const u64 BL = 256;
         u64 nb = (W + BL - 1) / BL;
@@ -993,13 +1210,13 @@ template <class MOD> struct Collider {
         for (u64 bi = 0; bi < nb; bi++) {
             V prod = M.r1;
             u64 a = bi * BL, b = std::min<u64>(W, a + BL);
-            for (u64 j = a; j < b; j++) prod = M.mul(prod, Wj[j]);
+            for (u64 j = a; j < b; j++) prod = M.mul(prod, cv[j]);
             flag[bi] = vgcd(prod, N) > 1;
         }
         for (u64 bi = 0; bi < nb; bi++) if (flag[bi]) {
             u64 a = bi * BL, b = std::min<u64>(W, a + BL);
             for (u64 j = a; j < b; j++)
-                if (vgcd(Wj[j], N) > 1) {
+                if (vgcd(cv[j], N) > 1) {
                     u64 e = 0;
                     V gg = open_row(c, W, j, &e);
                     if (gg) { S.W = W; S.e = e; S.how = "block"; return gg; }
@@ -1019,6 +1236,7 @@ template <class MOD> struct Collider {
         V g = vgcd(a % N, N);
         if (g > 1 && g < N) { S.how = "gcd(a,N)"; return g; }
         R.init(N);
+        R.threads = threads;
 
         V am = M.to(a % N);
         V b = mpow(am, N - 1);
@@ -1083,14 +1301,15 @@ template <class MOD> struct Collider {
                                "   --maxmem will not help -- raise NTT_MAXK and rebuild.\n",
                                want_k, NTT_MAXK);
                     else {
-                        // Say what the thread count is costing, since it is the one knob that
-                        // changes the answer without changing the machine.
-                        double lean = width_bytes(vbitlen(N), W, sp, 1, CoeffBytes<MOD>::value);
+                        // Fix 10 (see the notes): this used to also report what --threads was
+                        // costing and suggest lowering it, then binary-search the largest
+                        // thread count that would still fit rather than stopping outright.
+                        // Fix 1 removed the thing that message and that search were about: the
+                        // transform scratch no longer scales with --threads at all, so there is
+                        // no thread count to search over any more -- the cost below is the same
+                        // at any --threads, and --maxmem (or a smaller N) is the only lever left.
                         printf("   memory is the limit: needs about %.1f GiB (limit %.1f GiB).\n",
                                need / 1073741824.0, max_bytes / 1073741824.0);
-                        if (need - lean > 0.05 * need)
-                            printf("   %d threads cost %.1f GiB of that; --threads 1 would need %.1f GiB.\n",
-                                   threads, (need - lean) / 1073741824.0, lean / 1073741824.0);
                         printf("   raise the ceiling with --maxmem <GiB>, or --maxmem 0 for none.\n");
                     }
                     S.how = len_blocks ? "transform length 2^NTT_MAXK reached"
@@ -1159,17 +1378,24 @@ static Big collide_with(const Big &N, CollideStats *out, int threads, u64 b1, u6
     return 0;
 }
 
-// Three tiers, narrowest that fits:
-//   <= 126 bits : 128-bit Montgomery.  add()/sub() must not overflow a u128 and redc() needs
-//                 room for 2n, which is what caps it at 126.
-//   <= 254 bits : Barrett over a fixed-width inline integer.  No heap node per coefficient,
-//                 so the width ladder reaches noticeably further before running out of memory.
-//   otherwise   : arbitrary precision, so N stays uncapped -- just slower, as it always was.
+// Narrowest tier that fits:
+//   <= 126 bits  : 128-bit Montgomery.  add()/sub() must not overflow a u128 and redc() needs
+//                  room for 2n, which is what caps it at 126.
+//   <= 190/254/.. : Barrett over a fixed-width inline integer (fix 7: now a template, ModFixN
+//                  <BITS>, instead of one hand-written 256-bit tier) -- no heap node per
+//                  coefficient, so the width ladder reaches noticeably further before running
+//                  out of memory, and a tier is only ever as wide as the N in front of it needs.
+//   otherwise    : arbitrary precision, so N stays uncapped -- just slower, as it always was.
 static Big collide_factor(Big N, CollideStats *out = nullptr, int threads = 1,
                            u64 b1 = 4096, u64 psw = 1u << 18, u64 seed = 1) {
     int b = bitlen(N);
-    if (b <= 126) return collide_with<ModU128>  (N, out, threads, b1, psw, seed);
-    if (b <= 254) return collide_with<ModFix256>(N, out, threads, b1, psw, seed);
+    if (b <= 126)  return collide_with<ModU128>      (N, out, threads, b1, psw, seed);
+    if (b <= 190)  return collide_with<ModFixN<192>> (N, out, threads, b1, psw, seed);
+    if (b <= 254)  return collide_with<ModFixN<256>> (N, out, threads, b1, psw, seed);
+    if (b <= 382)  return collide_with<ModFixN<384>> (N, out, threads, b1, psw, seed);
+    if (b <= 510)  return collide_with<ModFixN<512>> (N, out, threads, b1, psw, seed);
+    if (b <= 766)  return collide_with<ModFixN<768>> (N, out, threads, b1, psw, seed);
+    if (b <= 1022) return collide_with<ModFixN<1024>>(N, out, threads, b1, psw, seed);
     return collide_with<ModBig>(N, out, threads, b1, psw, seed);
 }
 // =========================================================================================
@@ -1195,16 +1421,31 @@ static int selftest(int threads) {
     };
     for (const Case &c : cases) {
         Big N = parsebig(c.n);
-        CollideStats S128, SBig, SFix;
-        Big f  = run_one<ModU128>  (N, Big(c.a), S128, threads, 4, 16);
-        Big fb = run_one<ModBig>   (N, Big(c.a), SBig, threads, 4, 16);
-        Big ff = run_one<ModFix256>(N, Big(c.a), SFix, threads, 4, 16);
+        CollideStats S128, SBig;
+        Big f  = run_one<ModU128>(N, Big(c.a), S128, threads, 4, 16);
+        Big fb = run_one<ModBig> (N, Big(c.a), SBig, threads, 4, 16);
         bool ok = f > 1 && f < N && N % f == 0;
-        bool agree = (f == fb) && !strcmp(S128.how, SBig.how)
-                  && (f == ff) && !strcmp(S128.how, SFix.how);
+        bool agree = (f == fb) && !strcmp(S128.how, SBig.how);
+        // Fix 7: every fixed-width tier should agree with ModU128/ModBig on these same tiny
+        // N's too -- the tier only changes how much container a coefficient costs, never the
+        // arithmetic, so this is a direct check that ModFixN<BITS> generalises correctly for
+        // every BITS now in use, not just the one width (256) the file happened to hand-write
+        // before.
+        CollideStats SF192, SF384, SF512, SF768, SF1024;
+        Big f192  = run_one<ModFixN<192>> (N, Big(c.a), SF192,  threads, 4, 16);
+        Big f384  = run_one<ModFixN<384>> (N, Big(c.a), SF384,  threads, 4, 16);
+        Big f512  = run_one<ModFixN<512>> (N, Big(c.a), SF512,  threads, 4, 16);
+        Big f768  = run_one<ModFixN<768>> (N, Big(c.a), SF768,  threads, 4, 16);
+        Big f1024 = run_one<ModFixN<1024>>(N, Big(c.a), SF1024, threads, 4, 16);
+        bool tiers_agree = (f192 == fb) && !strcmp(S128.how, SF192.how)
+                        && (f384 == fb) && !strcmp(S128.how, SF384.how)
+                        && (f512 == fb) && !strcmp(S128.how, SF512.how)
+                        && (f768 == fb) && !strcmp(S128.how, SF768.how)
+                        && (f1024 == fb) && !strcmp(S128.how, SF1024.how);
+        agree = agree && tiers_agree;
         printf("  N=%-12s a=%-2llu -> %-12s via %-34s %s%s\n", c.n, (unsigned long long)c.a,
                bigstr(f).c_str(), S128.how, ok ? "ok" : "FAIL",
-               agree ? "" : "  <-- u128/Fix256/Big PATHS DISAGREE");
+               agree ? "" : "  <-- a fixed-width tier or ModBig DISAGREES with ModU128");
         bad += !ok;
         bad += !agree;
     }
@@ -1247,6 +1488,12 @@ static int selftest(int threads) {
 }
 
 int main(int argc, char **argv) {
+    // The big planes (res, the transform scratch) are exactly the allocations that should go
+    // straight to mmap and be handed back to the OS on free, instead of sitting in a per-thread
+    // glibc arena -- that per-arena fragmentation is where part of the measured 15% slack (see
+    // width_bytes) actually lives.  Two lines, set before anything else allocates.
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    mallopt(M_ARENA_MAX, 1);
     G_MAXMEM = detect_mem_budget();
     int threads = omp_get_max_threads(), bench = 0, count = 8, self = 0;
     u64 b1 = 4096, psw = 1u << 18;
@@ -1305,8 +1552,10 @@ int main(int argc, char **argv) {
                "\n"
                "  --maxmem defaults to this machine's available memory (%.1f GiB right now);\n"
                "           --maxmem 0 removes the ceiling entirely.\n"
-               "  --threads multiplies the transform scratch: each working thread holds two\n"
-               "           buffers of 2W words, so more threads is less reachable width.\n",
+               "  --threads no longer affects how much width fits in --maxmem: the transform\n"
+               "           scratch is one pair of buffers regardless of thread count, and the\n"
+               "           parallelism lives inside each transform instead of across threads\n"
+               "           holding a buffer apiece.\n",
                G_MAXMEM / 1073741824.0);
         return 1;
     }
